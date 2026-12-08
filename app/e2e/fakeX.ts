@@ -8,15 +8,47 @@ export const fakeXUrl = `http://127.0.0.1:${port}`
 export const deniedClientId = 'e2e-denied'
 /** A login with this Client ID gets access that expires at once and cannot be refreshed. */
 export const expiredClientId = 'e2e-expired'
+/** A post with this text is refused, with `refusalDetail` as the reason. */
+export const refusedText = 'e2e-refused'
+export const refusalDetail = 'You are not allowed to create a Tweet with duplicate content.'
+/** The ids of a published post: they differ, so a test can tell whether the image went with it. */
+export const textPostId = '123'
+export const imagePostId = '456'
+const mediaId = '789'
 
 function sendJson(response: ServerResponse, body: object, status = 200) {
   response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
 }
 
-async function sendToken(request: IncomingMessage, response: ServerResponse) {
+async function readBody(request: IncomingMessage) {
   let body = ''
   for await (const chunk of request.setEncoding('utf8')) body += chunk
-  const form = new URLSearchParams(body)
+  return body
+}
+
+async function sendMedia(request: IncomingMessage, response: ServerResponse) {
+  const body = JSON.parse(await readBody(request)) as { media?: string; media_category?: string }
+  if (!body.media || !['tweet_image', 'tweet_gif'].includes(body.media_category ?? '')) {
+    sendJson(response, { detail: 'bad upload' }, 400)
+    return
+  }
+  sendJson(response, { data: { id: mediaId } })
+}
+
+async function sendPost(request: IncomingMessage, response: ServerResponse) {
+  const body = JSON.parse(await readBody(request)) as { text?: string; media?: { media_ids?: string[] } }
+  const ids = body.media?.media_ids
+  if (body.text === refusedText) {
+    sendJson(response, { detail: refusalDetail }, 403)
+  } else if ((!body.text && !ids) || (ids && ids.join() !== mediaId)) {
+    sendJson(response, { detail: 'bad post' }, 400)
+  } else {
+    sendJson(response, { data: { id: ids ? imagePostId : textPostId } }, 201)
+  }
+}
+
+async function sendToken(request: IncomingMessage, response: ServerResponse) {
+  const form = new URLSearchParams(await readBody(request))
   const expired = form.get('client_id') === expiredClientId
   if (expired && form.get('grant_type') === 'refresh_token') {
     sendJson(response, { error: 'invalid_grant' }, 400)
@@ -50,6 +82,10 @@ export function startFakeX(): Promise<Server> {
       response.writeHead(200).end()
     } else if (route === 'GET /2/users/me') {
       sendJson(response, { data: { id: '1', name: 'E2E', username: 'e2e_user' } })
+    } else if (route === 'POST /2/media/upload') {
+      void sendMedia(request, response)
+    } else if (route === 'POST /2/tweets') {
+      void sendPost(request, response)
     } else {
       response.writeHead(404).end()
     }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tauri::State;
 
-use crate::core::x::{Account, Error, Status};
+use crate::core::x::{Account, Error, Post, Status};
 
 type Shared<'a> = State<'a, Arc<Account>>;
 
@@ -63,4 +63,24 @@ pub async fn x_open_console() -> Result<(), Error> {
     #[cfg(not(feature = "e2e"))]
     open::that_detached(crate::core::x::CONSOLE_URL).map_err(Error::Browser)?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn x_publish(
+    account: Shared<'_>,
+    connection_id: String,
+    text: String,
+    image: Option<String>,
+) -> Result<Post, Error> {
+    blocking(account, move |account| account.publish(&connection_id, &text, image.as_deref())).await
+}
+
+#[tauri::command]
+pub fn x_post_has_link(text: String) -> bool {
+    crate::core::x::has_link(&text)
+}
+
+#[tauri::command]
+pub async fn x_open_post(account: Shared<'_>, id: String) -> Result<(), Error> {
+    blocking(account, move |account| account.open_post(&id)).await
 }

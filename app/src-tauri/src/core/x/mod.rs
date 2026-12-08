@@ -1,9 +1,10 @@
-//! The X account: login (OAuth 2.0 with PKCE as a public client), the stored tokens and their refresh.
+//! The X account: login (OAuth 2.0 with PKCE as a public client), the stored tokens, their refresh and posting.
 //!
 //! Every call here blocks. No code, verifier or token goes into an error message or a log.
 
 mod loopback;
 mod oauth;
+mod post;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use loopback::Loopback;
 use oauth::{Failure, Grant};
+pub use post::{Post, has_link};
 
 /// The developer console, where a user creates the app that gives a Client ID.
 pub const CONSOLE_URL: &str = "https://console.x.com";
@@ -28,6 +30,10 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const REFRESH_AHEAD_SECS: u64 = 5 * 60;
 /// Far above a real Client ID (about 35 characters); only stops a pasted document.
 const MAX_CLIENT_ID: usize = 256;
+/// For `POST /2/tweets`: giving up early leaves the user not knowing whether the post exists.
+const POST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The connection id of tokens stored before there was one. A later login gets a random id, never this.
+const FIRST_CONNECTION: &str = "first";
 const SETTINGS_FILE: &str = "x.json";
 
 /// Messages are shown to the user as they are.
@@ -66,6 +72,36 @@ pub enum Error {
     NotConnected,
     #[error("Доступ к X истёк, подключите аккаунт снова.")]
     ReconnectRequired,
+    #[error("Добавьте текст или изображение.")]
+    EmptyPost,
+    #[error("Не удалось прочитать изображение.")]
+    UnreadableImage,
+    #[error("Подходят только изображения JPG, PNG, WEBP или GIF.")]
+    UnsupportedImage,
+    #[error("Изображение больше 5 МБ.")]
+    ImageTooLarge,
+    #[error("Публикация уже идёт. Дождитесь её окончания.")]
+    PublishInProgress,
+    #[error("Аккаунт X сменился после подтверждения. Пост не опубликован: проверьте аккаунт и отправьте снова.")]
+    AccountChanged,
+    #[error("X не смог обработать изображение. Пост не опубликован.")]
+    MediaFailed,
+    #[error("X слишком долго обрабатывает изображение. Пост не опубликован, попробуйте позже.")]
+    MediaNotReady,
+    #[error("X не принял доступ к аккаунту. Отключите аккаунт и подключите его снова.")]
+    AccessRejected,
+    #[error("На счёте X API нет кредитов. Пополните баланс в консоли X.")]
+    NoCredits,
+    /// Seconds to wait, when X said.
+    #[error("X ограничил частоту запросов. {}", post::retry_hint(*.0))]
+    RateLimited(Option<u64>),
+    #[error("X отклонил публикацию: {0}")]
+    Refused(String),
+    /// The request may have reached X, so it must not be repeated without looking.
+    #[error("X не подтвердил публикацию. Пост, возможно, уже опубликован: проверьте X, прежде чем отправлять снова.")]
+    PostUnconfirmed,
+    #[error("Некорректный номер поста.")]
+    InvalidPostId,
     #[error("Внутренняя ошибка приложения.")]
     Internal,
 }
@@ -133,6 +169,8 @@ pub struct Endpoints {
     pub token: String,
     pub revoke: String,
     pub me: String,
+    pub media_upload: String,
+    pub tweets: String,
 }
 
 impl Endpoints {
@@ -142,6 +180,8 @@ impl Endpoints {
             token: "https://api.x.com/2/oauth2/token".into(),
             revoke: "https://api.x.com/2/oauth2/revoke".into(),
             me: "https://api.x.com/2/users/me".into(),
+            media_upload: "https://api.x.com/2/media/upload".into(),
+            tweets: "https://api.x.com/2/tweets".into(),
         }
     }
 
@@ -154,6 +194,8 @@ impl Endpoints {
             token: format!("{base}/2/oauth2/token"),
             revoke: format!("{base}/2/oauth2/revoke"),
             me: format!("{base}/2/users/me"),
+            media_upload: format!("{base}/2/media/upload"),
+            tweets: format!("{base}/2/tweets"),
         }
     }
 }
@@ -164,13 +206,21 @@ pub struct Config {
     /// 0 takes any free port (tests only: X accepts just the registered one).
     pub port: u16,
     pub login_timeout: Duration,
+    /// How long to wait for the answer to a new post.
+    pub post_timeout: Duration,
     /// Where the Client ID, which is not secret, is kept.
     pub data_dir: PathBuf,
 }
 
 impl Config {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { endpoints: Endpoints::real(), port: CALLBACK_PORT, login_timeout: LOGIN_TIMEOUT, data_dir }
+        Self {
+            endpoints: Endpoints::real(),
+            port: CALLBACK_PORT,
+            login_timeout: LOGIN_TIMEOUT,
+            post_timeout: POST_TIMEOUT,
+            data_dir,
+        }
     }
 }
 
@@ -181,6 +231,8 @@ pub struct Status {
     pub callback_url: String,
     pub connected: bool,
     pub username: Option<String>,
+    /// Names one login: the same through refreshes, new after the account is connected again.
+    pub connection_id: Option<String>,
 }
 
 /// One login, from [`Account::begin_connect`] to [`Account::finish_connect`].
@@ -205,6 +257,12 @@ struct Tokens {
     /// Unix seconds.
     expires_at: u64,
     username: Option<String>,
+    #[serde(default = "first_connection")]
+    connection_id: String,
+}
+
+fn first_connection() -> String {
+    FIRST_CONNECTION.into()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -225,6 +283,8 @@ pub struct Account {
     latest: Mutex<Arc<AtomicBool>>,
     /// Held while a login listens for its callback, so there is never a second listener.
     listening: Mutex<()>,
+    /// Held while a post is being published.
+    publishing: Mutex<()>,
 }
 
 impl Account {
@@ -237,6 +297,7 @@ impl Account {
             unsaved: Mutex::default(),
             latest: Mutex::default(),
             listening: Mutex::default(),
+            publishing: Mutex::default(),
         }
     }
 
@@ -250,6 +311,7 @@ impl Account {
             client_id: self.client_id(),
             callback_url: loopback::callback_url(self.config.port),
             connected: tokens.is_some(),
+            connection_id: tokens.as_ref().map(|tokens| tokens.connection_id.clone()),
             username: tokens.and_then(|tokens| tokens.username),
         })
     }
@@ -298,6 +360,7 @@ impl Account {
     pub fn finish_connect(&self, attempt: Attempt) -> Result<Status, Error> {
         let pkce = oauth::Pkce::new()?;
         let state = oauth::random()?;
+        let connection_id = oauth::random()?;
         let (code, redirect_uri) = {
             // a cancelled login lets go of this within one poll
             let _listening = lock(&self.listening);
@@ -337,6 +400,7 @@ impl Account {
             refresh,
             expires_at: now().saturating_add(expires_in),
             username: None,
+            connection_id,
         };
         // a paid call: made once per login, and the login stands without the name
         if attempt.check().is_ok() {
@@ -361,6 +425,7 @@ impl Account {
             callback_url: loopback::callback_url(self.config.port),
             connected: true,
             username: tokens.username,
+            connection_id: Some(tokens.connection_id),
         })
     }
 
@@ -395,6 +460,12 @@ impl Account {
     /// Not connected; X refused the refresh token (the tokens are removed); or X, the network or the store
     /// failed (the tokens are kept).
     pub fn access_token(&self) -> Result<String, Error> {
+        self.current(None).map(|tokens| tokens.access)
+    }
+
+    /// What [`Self::access_token`] does, giving the whole pair as read under one lock. With a `connection`,
+    /// the pair of any other login is left alone and reported as [`Error::AccountChanged`].
+    fn current(&self, connection: Option<&str>) -> Result<Tokens, Error> {
         let mut unsaved = lock(&self.unsaved);
         if let Some(tokens) = unsaved.as_ref() {
             self.save(tokens)?;
@@ -402,8 +473,11 @@ impl Account {
         }
         // read under the lock: whoever held it before may have refreshed
         let Some(tokens) = self.load()? else { return Err(Error::NotConnected) };
+        if connection.is_some_and(|connection| connection != tokens.connection_id) {
+            return Err(Error::AccountChanged);
+        }
         if tokens.expires_at > now().saturating_add(REFRESH_AHEAD_SECS) {
-            return Ok(tokens.access);
+            return Ok(tokens);
         }
         // a store that cannot be written must be found out before X invalidates the stored token
         self.save(&tokens)?;
@@ -426,7 +500,21 @@ impl Account {
             *unsaved = Some(new);
             return Err(error);
         }
-        Ok(new.access)
+        Ok(new)
+    }
+
+    /// Marks an access token that X refused as expired, so that [`Self::access_token`] replaces it. Does
+    /// nothing when that token has been replaced already.
+    fn expire(&self, rejected: &str) -> Result<(), Error> {
+        let unsaved = lock(&self.unsaved);
+        // an unsaved pair is newer than anything X has seen, and the stored one is dead
+        if unsaved.is_some() {
+            return Ok(());
+        }
+        match self.load()? {
+            Some(tokens) if tokens.access == rejected => self.save(&Tokens { expires_at: 0, ..tokens }),
+            _ => Ok(()),
+        }
     }
 
     fn revoke(&self, tokens: &Tokens) {
