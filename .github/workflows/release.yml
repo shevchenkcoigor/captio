@@ -1,0 +1,107 @@
+name: Release
+
+# Pushing a tag `vX.Y.Z` (equal to `version` in app/src-tauri/tauri.conf.json, on a commit that is in main) runs
+# the checks, then builds installers into a DRAFT GitHub Release.
+# Installed apps see nothing until the draft is published by hand, after the installer was tested.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+# Two runs for one tag would upload into the same draft.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  verify:
+    name: Verify the tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag matches the app version
+        run: |
+          version=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          if [ "v$version" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} != version v$version in tauri.conf.json" >&2
+            exit 1
+          fi
+      - name: Tagged commit is in main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "tag ${GITHUB_REF_NAME} points to a commit that is not in main" >&2
+            exit 1
+          fi
+
+  checks:
+    name: Checks
+    needs: verify
+    uses: ./.github/workflows/checks.yml
+
+  # One draft created up front: parallel builds would otherwise race and create several.
+  draft:
+    name: Draft release
+    needs: checks
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "Captio $GITHUB_REF_NAME" --notes "See the commit history for changes."
+          elif [ "$is_draft" != "true" ]; then
+            echo "release $GITHUB_REF_NAME is already published; release a new version instead" >&2
+            exit 1
+          fi
+          release_id=$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: draft
+    name: Release (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: macOS arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { label: macOS x64, os: macos-latest, target: x86_64-apple-darwin }
+          - { label: Linux x64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { label: Windows, os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: rustup toolchain install # as in rust-toolchain.toml
+      - name: Tauri system libraries
+        if: matrix.os == 'ubuntu-latest'
+        timeout-minutes: 10 # apt-get has hung for 20+ minutes before
+        uses: ./.github/actions/setup-linux
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - run: npm ci
+        working-directory: app
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          releaseId: ${{ needs.draft.outputs.release_id }}
+          releaseBody: See the commit history for changes.
+          releaseDraft: true
+          # Retries the build (a tool download can fail) and the uploads into the draft above; with `releaseId`
+          # set, the action creates no release.
+          retryAttempts: 2
+          args: --target ${{ matrix.target }}
