@@ -3,6 +3,7 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fakeXUrl } from './fakeX.ts'
 
 const home = (process.env.CAPTIO_E2E_HOME ??= mkdtempSync(join(tmpdir(), 'captio-e2e-')))
 const executable = process.platform === 'win32' ? 'captio.exe' : 'captio'
@@ -15,4 +16,5 @@ export const appEnv = {
   XDG_DATA_HOME: join(home, '.local', 'share'),
   XDG_CONFIG_HOME: join(home, '.config'),
   XDG_CACHE_HOME: join(home, '.cache'),
+  CAPTIO_E2E_X_URL: fakeXUrl,
 }
