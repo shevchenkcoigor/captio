@@ -1,0 +1,29 @@
+{
+  "identifier": "com.captio.e2e",
+  "app": {
+    "windows": [
+      {
+        "title": "Captio",
+        "width": 1280,
+        "height": 720,
+        "resizable": true,
+        "fullscreen": false,
+        "focus": false
+      }
+    ],
+    "security": {
+      "capabilities": [
+        "default",
+        {
+          "identifier": "e2e",
+          "windows": [
+            "main"
+          ],
+          "permissions": [
+            "wdio-webdriver:default"
+          ]
+        }
+      ]
+    }
+  }
+}
