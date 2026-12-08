@@ -13,7 +13,7 @@ pub fn account(data_dir: PathBuf) -> Account {
     use crate::core::x::Config;
 
     let browser = |url: &str| open::that_detached(url);
-    Account::new(Config::new(data_dir), Box::new(crate::secrets::Keychain), Box::new(browser))
+    Account::new(Config::new(data_dir), Box::new(crate::secrets::Keychain::X), Box::new(browser))
 }
 
 #[cfg(feature = "e2e")]

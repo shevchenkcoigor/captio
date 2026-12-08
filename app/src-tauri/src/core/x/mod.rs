@@ -2,19 +2,22 @@
 //!
 //! Every call here blocks. No code, verifier or token goes into an error message or a log.
 
-mod loopback;
 mod oauth;
 #[cfg(test)]
 mod tests;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use loopback::Loopback;
+#[cfg(any(test, feature = "e2e"))]
+pub use crate::core::auth::MemoryStore;
+use crate::core::auth::loopback::{self, Loopback};
+pub use crate::core::auth::{Opener, StoreError, TokenStore};
+use crate::core::auth::{lock, now};
 use oauth::{Failure, Grant};
 
 /// The developer console, where a user creates the app that gives a Client ID.
@@ -76,56 +79,18 @@ impl Serialize for Error {
     }
 }
 
-/// Why the secret store failed, in the words of the platform.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct StoreError(pub String);
-
-/// Holds one secret blob: the OS keychain in the app, memory in tests.
-pub trait TokenStore: Send + Sync {
-    /// `None` when nothing is stored.
-    ///
-    /// # Errors
-    /// The store cannot be read.
-    fn load(&self) -> Result<Option<Vec<u8>>, StoreError>;
-
-    /// Replaces the blob in one write.
-    ///
-    /// # Errors
-    /// The store cannot be written.
-    fn save(&self, blob: &[u8]) -> Result<(), StoreError>;
-
-    /// Succeeds when nothing is stored.
-    ///
-    /// # Errors
-    /// The blob cannot be removed.
-    fn delete(&self) -> Result<(), StoreError>;
-}
-
-/// A store that forgets everything on exit.
-#[cfg(any(test, feature = "e2e"))]
-#[derive(Default)]
-pub struct MemoryStore(Mutex<Option<Vec<u8>>>);
-
-#[cfg(any(test, feature = "e2e"))]
-impl TokenStore for MemoryStore {
-    fn load(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(lock(&self.0).clone())
-    }
-
-    fn save(&self, blob: &[u8]) -> Result<(), StoreError> {
-        *lock(&self.0) = Some(blob.to_vec());
-        Ok(())
-    }
-
-    fn delete(&self) -> Result<(), StoreError> {
-        *lock(&self.0) = None;
-        Ok(())
+impl From<loopback::Error> for Error {
+    fn from(error: loopback::Error) -> Self {
+        match error {
+            loopback::Error::PortBusy(port) => Self::PortBusy(port),
+            loopback::Error::Listen(port, cause) => Self::Listen(port, cause),
+            loopback::Error::Denied => Self::Denied,
+            loopback::Error::Cancelled => Self::Cancelled,
+            loopback::Error::TimedOut => Self::TimedOut,
+            loopback::Error::Rejected(code) => Self::Rejected(code),
+        }
     }
 }
-
-/// Opens a URL in a browser. It must return without waiting for the login, which is answered after it returns.
-pub type Opener = Box<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct Endpoints {
@@ -481,13 +446,4 @@ fn refresh_error(failure: Failure) -> Error {
         Failure::Status { status, .. } => Error::Unavailable(status),
         Failure::Malformed => Error::BadResponse,
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
-}
-
-/// None of the guarded values can be left half-changed by a panic.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

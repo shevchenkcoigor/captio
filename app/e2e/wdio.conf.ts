@@ -2,6 +2,7 @@ import { browser } from '@wdio/globals'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { appBinary as binary, appEnv } from './environment.ts'
+import { startFakePinterest } from './fakePinterest.ts'
 import { startFakeX } from './fakeX.ts'
 
 const artifacts = resolve(import.meta.dirname, 'artifacts')
@@ -40,10 +41,12 @@ export const config: WebdriverIO.Config = {
     const name = `failed-${test.parent}-${test.title}`.replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 120)
     await browser.saveScreenshot(join(artifacts, 'screenshots', `${name}.png`)).catch(() => undefined)
   },
-  // runs in the launcher before the service starts the app, and the server lives as long as the run
+  // runs in the launcher before the service starts the app, and the servers live as long as the run
   async onPrepare() {
     mkdirSync(join(artifacts, 'screenshots'), { recursive: true })
     const fakeX = await startFakeX()
     fakeX.unref()
+    const fakePinterest = await startFakePinterest()
+    fakePinterest.unref()
   },
 }
