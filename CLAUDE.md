@@ -19,6 +19,8 @@ Enable the hooks once per clone: `git config core.hooksPath .githooks`. A fresh 
 
 Logic goes in `app/src-tauri/src/core/` (no Tauri types). `*_cmd.rs` stay thin. React pages in `app/src/pages/` only render state and invoke commands; `app/src/lib/api.ts` matches the Rust commands.
 
+`core/` receives everything external (secrets, browser, API endpoints, and the clock when a test depends on it) as a parameter or trait; real implementations are chosen in the command layer. Add a trait only when a test or a second implementation needs it.
+
 ## Rules
 
 - **New code is written by the subagents in `.claude/agents/`** (`rust-dev`, `ts-dev`, `build-dev`), and `reviewer` runs before a commit. This is a standing request to spawn them. They do not commit or push. Documentation-only changes need no agent.
