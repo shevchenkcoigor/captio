@@ -23,3 +23,26 @@ tauri-plugin-wdio-webdriver = { version = "1.5", optional = true }
 serde_json = "1.0.157"
 serde = { version = "1.0", features = ["derive"] }
 tauri = { version = "2.12.7", features = [] }
+tauri-plugin-single-instance = "2.5.5"
+base64 = "0.23.1"
+getrandom = "0.4"
+sha2 = "0.11"
+thiserror = "2"
+url = "2"
+# The OS decides which certificates are trusted.
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+open = { version = "5", features = ["shellexecute-on-windows"] }
+
+# The OS credential store of each platform (the tokens live there).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Secret Service (GNOME Keyring, KWallet): survives a reboot, unlike the kernel keyutils store (linux-native).
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"
