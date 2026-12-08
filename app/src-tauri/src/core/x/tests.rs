@@ -10,16 +10,28 @@ use url::{Url, form_urlencoded};
 
 use super::*;
 
+mod post;
+
 const CLIENT_ID: &str = "test-client";
+const CONNECTION: &str = "connection-0";
 
 #[derive(Debug, Clone)]
 struct Request {
     path: String,
     authorization: String,
+    content_type: String,
     form: HashMap<String, String>,
+    body: String,
 }
 
-type Answers = Box<dyn Fn(&Request) -> (u16, String) + Send + Sync>;
+struct Reply {
+    /// 0 closes the connection without an answer.
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: String,
+}
+
+type Answers = Box<dyn Fn(&Request) -> Reply + Send + Sync>;
 
 struct FakeX {
     url: String,
@@ -28,6 +40,13 @@ struct FakeX {
 
 impl FakeX {
     fn start(answers: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static) -> Self {
+        Self::replying(move |request| {
+            let (status, body) = answers(request);
+            Reply { status, headers: Vec::new(), body }
+        })
+    }
+
+    fn replying(answers: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -52,7 +71,7 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, answers: &Answers) {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let (mut length, mut authorization) = (0, String::new());
+    let (mut length, mut authorization, mut content_type) = (0, String::new(), String::new());
     loop {
         line.clear();
         reader.read_line(&mut line).unwrap();
@@ -60,16 +79,23 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, answers: &Answers) {
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.trim().parse().unwrap(),
             "authorization" => value.trim().clone_into(&mut authorization),
+            "content-type" => value.trim().clone_into(&mut content_type),
             _ => {}
         }
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    let request = Request { path, authorization, form: form_urlencoded::parse(&body).into_owned().collect() };
+    let form = form_urlencoded::parse(&body).into_owned().collect();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let request = Request { path, authorization, content_type, form, body };
     lock(log).push(request.clone());
-    let (status, body) = answers(&request);
+    let Reply { status, headers, body } = answers(&request);
+    if status == 0 {
+        return;
+    }
+    let headers: String = headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
     let response = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     // the client may have given up
@@ -131,6 +157,7 @@ impl Store {
             refresh: "refresh-0".into(),
             expires_at: now() + expires_in,
             username: Some("captio_test".into()),
+            connection_id: CONNECTION.into(),
         };
         self.memory.save(&serde_json::to_vec(&tokens).unwrap()).unwrap();
     }
@@ -159,6 +186,7 @@ fn setup_with(x: &str, change: impl FnOnce(&mut Config)) -> Setup {
         endpoints: Endpoints::at(x),
         port: 0,
         login_timeout: Duration::from_secs(20),
+        post_timeout: Duration::from_secs(20),
         data_dir: dir.path().join("data"),
     };
     change(&mut config);
@@ -712,6 +740,7 @@ fn long_tokens_fit_the_windows_credential_limit() {
         refresh: "r".repeat(1000),
         expires_at: u64::MAX,
         username: Some("u".repeat(15)),
+        connection_id: oauth::random().unwrap(),
     };
     assert!(serde_json::to_vec(&tokens).unwrap().len() <= 2560);
 }

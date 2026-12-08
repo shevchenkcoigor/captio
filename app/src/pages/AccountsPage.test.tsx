@@ -21,8 +21,9 @@ const disconnected: XStatus = {
   callbackUrl: 'http://127.0.0.1:8765/callback',
   connected: false,
   username: null,
+  connectionId: null,
 }
-const connected: XStatus = { ...disconnected, connected: true, username: 'name' }
+const connected: XStatus = { ...disconnected, connected: true, username: 'name', connectionId: 'c1' }
 
 beforeEach(() => {
   vi.resetAllMocks()

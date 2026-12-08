@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { xCancelConnect, xCheck, xConnect, xDisconnect, xOpenConsole, xStatus, type XStatus } from '../lib/api'
+import { button } from './styles'
 
-const button = 'rounded border px-3 py-1 disabled:opacity-50'
-
-export function XAccount({ name }: { name: string }) {
+export function XAccount({ name, statusRevision }: { name: string; statusRevision: number }) {
   const [status, setStatus] = useState<XStatus | null>(null)
   const [clientId, setClientId] = useState('')
   const [pending, setPending] = useState<'connect' | 'disconnect' | null>(null)
@@ -30,6 +29,20 @@ export function XAccount({ name }: { name: string }) {
       if (connecting.current) void xCancelConnect()
     }
   }, [])
+
+  // Publishing can remove access that is no longer valid. Only the status is replaced: the Client ID field may
+  // hold what the user is typing. A pending connect or disconnect sets the status itself.
+  const reload = useEffectEvent(() => {
+    if (!status || pending) return
+    const startedAt = commands.current
+    xStatus().then((stored) => {
+      if (commands.current === startedAt) setStatus(stored)
+    }, report)
+  })
+  useEffect(() => {
+    // 0 is the first load, which the effect above does
+    if (statusRevision > 0) reload()
+  }, [statusRevision])
 
   /** Finds out whether the stored access still works, while the stored status is already shown. */
   async function check() {

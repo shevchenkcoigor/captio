@@ -46,6 +46,9 @@ pub fn run() {
             x_cmd::x_cancel_connect,
             x_cmd::x_disconnect,
             x_cmd::x_open_console,
+            x_cmd::x_publish,
+            x_cmd::x_post_has_link,
+            x_cmd::x_open_post,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Captio");

@@ -11,8 +11,12 @@ const NO_X: &str = "http://127.0.0.1:9";
 
 pub fn account(data_dir: PathBuf) -> Account {
     let base = std::env::var(X_URL_ENV).unwrap_or_else(|_| NO_X.into());
-    let config = Config { endpoints: Endpoints::at(&base), ..Config::new(data_dir) };
-    Account::new(config, Box::new(MemoryStore::default()), Box::new(browse))
+    let endpoints = Endpoints::at(&base);
+    let authorize = endpoints.authorize.clone();
+    let config = Config { endpoints, ..Config::new(data_dir) };
+    // only the fake's login page is visited: a link to a post leads to the real X
+    let browser = move |url: &str| if url.starts_with(&authorize) { browse(url) } else { Ok(()) };
+    Account::new(config, Box::new(MemoryStore::default()), Box::new(browser))
 }
 
 /// Follows the redirect of the fake's authorize page to the app's callback, on its own thread because the
