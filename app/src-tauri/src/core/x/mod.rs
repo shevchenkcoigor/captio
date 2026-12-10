@@ -7,18 +7,19 @@ mod oauth;
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 #[cfg(any(test, feature = "e2e"))]
 pub use crate::core::auth::MemoryStore;
+use crate::core::auth::login::{self, LoginError};
 use crate::core::auth::loopback::{self, Loopback};
 pub use crate::core::auth::{Opener, StoreError, TokenStore};
-use crate::core::auth::{lock, now};
-use oauth::{Failure, Grant};
+use crate::core::auth::{lock, now, read_settings, serialize_as_message, write_settings};
+use oauth::Grant;
 
 /// The developer console, where a user creates the app that gives a Client ID.
 pub const CONSOLE_URL: &str = "https://console.x.com";
@@ -73,21 +74,21 @@ pub enum Error {
     Internal,
 }
 
-impl Serialize for Error {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
-    }
-}
+serialize_as_message!(Error);
 
-impl From<loopback::Error> for Error {
-    fn from(error: loopback::Error) -> Self {
+impl From<LoginError> for Error {
+    fn from(error: LoginError) -> Self {
         match error {
-            loopback::Error::PortBusy(port) => Self::PortBusy(port),
-            loopback::Error::Listen(port, cause) => Self::Listen(port, cause),
-            loopback::Error::Denied => Self::Denied,
-            loopback::Error::Cancelled => Self::Cancelled,
-            loopback::Error::TimedOut => Self::TimedOut,
-            loopback::Error::Rejected(code) => Self::Rejected(code),
+            LoginError::PortBusy(port) => Self::PortBusy(port),
+            LoginError::Listen(port, cause) => Self::Listen(port, cause),
+            LoginError::Browser(cause) => Self::Browser(cause),
+            LoginError::Denied => Self::Denied,
+            LoginError::Cancelled => Self::Cancelled,
+            LoginError::TimedOut => Self::TimedOut,
+            LoginError::Rejected(reason) => Self::Rejected(reason),
+            LoginError::Network => Self::Network,
+            LoginError::Unavailable(status) => Self::Unavailable(status),
+            LoginError::BadResponse => Self::BadResponse,
         }
     }
 }
@@ -156,7 +157,7 @@ pub struct Attempt {
 
 impl Attempt {
     fn check(&self) -> Result<(), Error> {
-        if self.cancelled.load(Ordering::SeqCst) { Err(Error::Cancelled) } else { Ok(()) }
+        Ok(login::check(&self.cancelled)?)
     }
 }
 
@@ -226,15 +227,12 @@ impl Account {
     /// X refused the refresh token (the tokens are removed), or the store cannot be read at all. Any other
     /// failure of the refresh leaves the account connected.
     pub fn check(&self) -> Result<Status, Error> {
-        let before = self.status()?;
-        if !before.connected {
-            return Ok(before);
-        }
-        match self.access_token() {
-            Err(Error::ReconnectRequired) => Err(Error::ReconnectRequired),
-            // nothing else says the login is lost; whatever needs the token next reports it
-            Ok(_) | Err(_) => Ok(self.status().unwrap_or(before)),
-        }
+        login::checked_status(
+            || self.status(),
+            |status| status.connected,
+            || self.access_token(),
+            |error| matches!(error, Error::ReconnectRequired),
+        )
     }
 
     /// Saves the Client ID and cancels the login that is still pending, if any. Returns at once, so a
@@ -251,8 +249,7 @@ impl Account {
             return Err(Error::InvalidClientId);
         }
         self.save_client_id(client_id).map_err(Error::Settings)?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        std::mem::replace(&mut *lock(&self.latest), Arc::clone(&cancelled)).store(true, Ordering::SeqCst);
+        let cancelled = login::begin(&self.latest);
         Ok(Attempt { client_id: client_id.to_owned(), cancelled })
     }
 
@@ -263,22 +260,25 @@ impl Account {
     pub fn finish_connect(&self, attempt: Attempt) -> Result<Status, Error> {
         let pkce = oauth::Pkce::new()?;
         let state = oauth::random()?;
-        let (code, redirect_uri) = {
-            // a cancelled login lets go of this within one poll
-            let _listening = lock(&self.listening);
-            attempt.check()?;
-            let loopback = Loopback::bind(self.config.port)?;
-            let redirect_uri = loopback.redirect_uri();
-            let url = oauth::authorize_url(
-                &self.config.endpoints,
-                &attempt.client_id,
-                &redirect_uri,
-                &state,
-                &pkce.challenge,
-            )?;
-            (self.open_url)(&url).map_err(Error::Browser)?;
-            (loopback.wait(&state, self.config.login_timeout, &attempt.cancelled)?, redirect_uri)
-        };
+        let (code, redirect_uri) = login::wait_for_code(
+            &self.listening,
+            &attempt.cancelled,
+            &state,
+            self.config.login_timeout,
+            &self.open_url,
+            || {
+                let loopback = Loopback::bind(self.config.port)?;
+                let redirect_uri = loopback.redirect_uri();
+                let url = oauth::authorize_url(
+                    &self.config.endpoints,
+                    &attempt.client_id,
+                    &redirect_uri,
+                    &state,
+                    &pkce.challenge,
+                )?;
+                Ok::<_, Error>((loopback, url, redirect_uri))
+            },
+        )?;
         attempt.check()?;
 
         let grant = oauth::exchange(
@@ -289,7 +289,7 @@ impl Account {
             &redirect_uri,
             &pkce.verifier,
         )
-        .map_err(login_error)?;
+        .map_err(|failure| failure.at_login())?;
         let Grant { access_token, refresh_token, expires_in } = grant;
         // without `offline.access` the login would last two hours
         let Some(refresh) = refresh_token else {
@@ -331,7 +331,7 @@ impl Account {
 
     /// Makes the pending login fail with [`Error::Cancelled`] and free the port. Does nothing without one.
     pub fn cancel_connect(&self) {
-        lock(&self.latest).store(true, Ordering::SeqCst);
+        login::cancel(&self.latest);
     }
 
     /// Removes the tokens, then asks X to revoke them (without insisting). The Client ID stays.
@@ -360,11 +360,7 @@ impl Account {
     /// Not connected; X refused the refresh token (the tokens are removed); or X, the network or the store
     /// failed (the tokens are kept).
     pub fn access_token(&self) -> Result<String, Error> {
-        let mut unsaved = lock(&self.unsaved);
-        if let Some(tokens) = unsaved.as_ref() {
-            self.save(tokens)?;
-            *unsaved = None;
-        }
+        let mut unsaved = login::lock_saved(&self.unsaved, |tokens| self.save(tokens))?;
         // read under the lock: whoever held it before may have refreshed
         let Some(tokens) = self.load()? else { return Err(Error::NotConnected) };
         if tokens.expires_at > now().saturating_add(REFRESH_AHEAD_SECS) {
@@ -379,7 +375,7 @@ impl Account {
                 drop(self.store.delete());
                 return Err(Error::ReconnectRequired);
             }
-            Err(failure) => return Err(refresh_error(failure)),
+            Err(failure) => return Err(failure.at_refresh().into()),
         };
         let new = Tokens {
             access: grant.access_token,
@@ -411,39 +407,10 @@ impl Account {
     }
 
     fn client_id(&self) -> String {
-        // a missing or damaged file only means typing the Client ID again
-        std::fs::read(self.config.data_dir.join(SETTINGS_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
-            .unwrap_or_default()
-            .client_id
+        read_settings::<Settings>(&self.config.data_dir, SETTINGS_FILE).client_id
     }
 
     fn save_client_id(&self, client_id: &str) -> std::io::Result<()> {
-        let dir = &self.config.data_dir;
-        std::fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec(&Settings { client_id: client_id.to_owned() })?;
-        let partial = dir.join(format!("{SETTINGS_FILE}.part"));
-        std::fs::write(&partial, bytes)?;
-        std::fs::rename(partial, dir.join(SETTINGS_FILE))
-    }
-}
-
-fn login_error(failure: Failure) -> Error {
-    match failure {
-        Failure::Network => Error::Network,
-        Failure::Status { status, .. } if status == 429 || status >= 500 => Error::Unavailable(status),
-        Failure::Status { status, code: Some(code) } => Error::Rejected(format!("HTTP {status}, {code}")),
-        Failure::Status { status, code: None } => Error::Rejected(format!("HTTP {status}")),
-        Failure::Malformed => Error::BadResponse,
-    }
-}
-
-/// For the failures that keep the tokens.
-fn refresh_error(failure: Failure) -> Error {
-    match failure {
-        Failure::Network => Error::Network,
-        Failure::Status { status, .. } => Error::Unavailable(status),
-        Failure::Malformed => Error::BadResponse,
+        write_settings(&self.config.data_dir, SETTINGS_FILE, &Settings { client_id: client_id.to_owned() })
     }
 }

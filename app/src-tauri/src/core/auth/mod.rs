@@ -1,13 +1,18 @@
 //! What the logins of all networks share: the secret store, the callback server and the token requests.
 
+pub mod login;
 pub mod loopback;
+#[cfg(test)]
+pub mod testing;
 
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use ureq::tls::{RootCerts, TlsConfig};
 
 /// For a token request. Long, because giving up on a refresh that was already performed loses the login.
@@ -16,6 +21,18 @@ const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
 pub const OPTIONAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 32 bytes are 43 base64url characters, the shortest PKCE verifier allowed (RFC 7636).
 const RANDOM_BYTES: usize = 32;
+
+/// Makes an error reach the frontend as the message for the user.
+macro_rules! serialize_as_message {
+    ($error:ty) => {
+        impl serde::Serialize for $error {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
+    };
+}
+pub(crate) use serialize_as_message;
 
 /// Why the secret store failed, in the words of the platform.
 #[derive(Debug, thiserror::Error)]
@@ -148,4 +165,19 @@ pub fn read_grant(
         return Err(Failure::Status { status: status.as_u16(), code: error_code(&body) });
     }
     serde_json::from_str::<Grant>(&body).ok().filter(|grant| !grant.access_token.is_empty()).ok_or(Failure::Malformed)
+}
+
+/// Settings that are not secret. A missing or damaged file only means typing them again.
+pub fn read_settings<T: Default + DeserializeOwned>(dir: &Path, file: &str) -> T {
+    std::fs::read(dir.join(file)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// # Errors
+/// The directory or the file cannot be written.
+pub fn write_settings(dir: &Path, file: &str, settings: &impl Serialize) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec(settings)?;
+    let partial = dir.join(format!("{file}.part"));
+    std::fs::write(&partial, bytes)?;
+    std::fs::rename(partial, dir.join(file))
 }

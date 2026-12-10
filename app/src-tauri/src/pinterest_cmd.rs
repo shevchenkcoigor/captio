@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use tauri::State;
 
+#[cfg(not(feature = "e2e"))]
+use crate::core::auth::login::LoginError;
 use crate::core::pinterest::{Account, Error, Status};
 
 type Shared<'a> = State<'a, Arc<Account>>;
@@ -67,6 +69,6 @@ pub async fn pinterest_disconnect(account: Shared<'_>) -> Result<Status, Error> 
 pub async fn pinterest_open_console() -> Result<(), Error> {
     // a window test must not open a browser on the machine that runs it
     #[cfg(not(feature = "e2e"))]
-    open::that_detached(crate::core::pinterest::CONSOLE_URL).map_err(Error::Browser)?;
+    open::that_detached(crate::core::pinterest::CONSOLE_URL).map_err(LoginError::Browser)?;
     Ok(())
 }

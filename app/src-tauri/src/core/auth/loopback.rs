@@ -2,11 +2,12 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use url::form_urlencoded;
 
+use super::login::{self, LoginError};
 use super::sanitized;
 
 const CALLBACK_PATH: &str = "/callback";
@@ -26,18 +27,6 @@ const UNSUPPORTED_FAMILY: i32 = 10047;
 const UNSUPPORTED_FAMILY: i32 = 97;
 #[cfg(target_os = "macos")]
 const UNSUPPORTED_FAMILY: i32 = 47;
-
-/// Why no authorization code came. Each network words these for the user itself.
-#[derive(Debug)]
-pub enum Error {
-    PortBusy(u16),
-    Listen(u16, std::io::Error),
-    Denied,
-    Cancelled,
-    TimedOut,
-    /// An error code from the network, safe to show.
-    Rejected(String),
-}
 
 pub fn callback_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}{CALLBACK_PATH}")
@@ -61,11 +50,11 @@ struct Connection {
 }
 
 /// What a request means for the login; `None` leaves it waiting.
-type Outcome = Option<Result<String, Error>>;
+type Outcome = Option<Result<String, LoginError>>;
 
 impl Loopback {
     /// Listens on 127.0.0.1. Port 0 takes any free one.
-    pub fn bind(port: u16) -> Result<Self, Error> {
+    pub fn bind(port: u16) -> Result<Self, LoginError> {
         let failed = |error| bind_error(port, error);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
         listener.set_nonblocking(true).map_err(failed)?;
@@ -75,7 +64,7 @@ impl Loopback {
 
     /// [`Self::bind`] and the same port on `::1`: a browser may resolve `localhost` to either, and whoever else
     /// listens there would get the redirect.
-    pub fn bind_localhost(port: u16) -> Result<Self, Error> {
+    pub fn bind_localhost(port: u16) -> Result<Self, LoginError> {
         let mut loopback = Self::bind(port)?;
         match TcpListener::bind((Ipv6Addr::LOCALHOST, loopback.port)) {
             Ok(listener) => {
@@ -99,7 +88,7 @@ impl Loopback {
     }
 
     /// Returns the authorization code. The port is free once this returns.
-    pub fn wait(self, state: &str, timeout: Duration, cancelled: &AtomicBool) -> Result<String, Error> {
+    pub fn wait(self, state: &str, timeout: Duration, cancelled: &AtomicBool) -> Result<String, LoginError> {
         let deadline = Instant::now() + timeout;
         let mut connections: Vec<Connection> = Vec::new();
         loop {
@@ -130,21 +119,19 @@ impl Loopback {
                     index += 1;
                 }
             }
-            if cancelled.load(Ordering::SeqCst) {
-                return Err(Error::Cancelled);
-            }
+            login::check(cancelled)?;
             if Instant::now() >= deadline {
-                return Err(Error::TimedOut);
+                return Err(LoginError::TimedOut);
             }
             std::thread::sleep(POLL);
         }
     }
 }
 
-fn bind_error(port: u16, error: std::io::Error) -> Error {
+fn bind_error(port: u16, error: std::io::Error) -> LoginError {
     match error.kind() {
-        ErrorKind::AddrInUse => Error::PortBusy(port),
-        _ => Error::Listen(port, error),
+        ErrorKind::AddrInUse => LoginError::PortBusy(port),
+        _ => LoginError::Listen(port, error),
     }
 }
 
@@ -206,9 +193,9 @@ fn reply(request_line: &str, state: &str) -> (&'static str, &'static str, Outcom
     }
     if let Some(error) = value("error") {
         let error = if error == "access_denied" {
-            Error::Denied
+            LoginError::Denied
         } else {
-            Error::Rejected(sanitized(&error).unwrap_or_else(|| "ошибка авторизации".into()))
+            LoginError::Rejected(sanitized(&error).unwrap_or_else(|| "ошибка авторизации".into()))
         };
         return ("200 OK", "Доступ не выдан. Вернитесь в Captio.", Some(Err(error)));
     }

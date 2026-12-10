@@ -1,86 +1,24 @@
 //! The account against a fake Pinterest on this machine. Nothing here reaches the real one.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use base64::engine::general_purpose::STANDARD;
-use url::{Url, form_urlencoded};
 
 use super::*;
 use crate::core::auth::MemoryStore;
+use crate::core::auth::login::LoginError;
+use crate::core::auth::testing::{
+    Fake, Gated, Request, Store, approve, authorize, disconnect_during_refresh, free_port, gated, stop_while_held,
+    visit,
+};
 
 const APP_ID: &str = "1234567";
 const SECRET: &str = "the-secret-key";
 const TOKEN: &str = "/v5/oauth/token";
 const ME: &str = "/v5/user_account";
 const MONTH_SECS: u64 = 30 * DAY_SECS;
-
-#[derive(Debug, Clone)]
-struct Request {
-    path: String,
-    authorization: String,
-    form: HashMap<String, String>,
-}
-
-type Answers = Box<dyn Fn(&Request) -> (u16, String) + Send + Sync>;
-
-struct Fake {
-    url: String,
-    seen: Arc<Mutex<Vec<Request>>>,
-}
-
-impl Fake {
-    fn start(answers: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
-        let answers: Arc<Answers> = Arc::new(Box::new(answers));
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (log, answers) = (Arc::clone(&log), Arc::clone(&answers));
-                std::thread::spawn(move || serve(stream, &log, answers.as_ref()));
-            }
-        });
-        Self { url, seen }
-    }
-
-    fn requests(&self, path: &str) -> Vec<Request> {
-        lock(&self.seen).iter().filter(|request| request.path == path).cloned().collect()
-    }
-}
-
-fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, answers: &Answers) {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let (mut length, mut authorization) = (0, String::new());
-    loop {
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        let Some((name, value)) = line.trim().split_once(':') else { break };
-        match name.to_ascii_lowercase().as_str() {
-            "content-length" => length = value.trim().parse().unwrap(),
-            "authorization" => value.trim().clone_into(&mut authorization),
-            _ => {}
-        }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    let request = Request { path, authorization, form: form_urlencoded::parse(&body).into_owned().collect() };
-    lock(log).push(request.clone());
-    let (status, body) = answers(&request);
-    let response = format!(
-        "HTTP/1.1 {status} P\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    // the client may have given up
-    drop(reader.get_mut().write_all(response.as_bytes()));
-}
 
 fn grant(number: usize) -> String {
     format!(
@@ -109,16 +47,6 @@ fn answering(status: u16, body: &'static str) -> Fake {
     Fake::start(move |_| (status, body.into()))
 }
 
-/// Memory that counts the writes and can be told to refuse them.
-#[derive(Default)]
-struct Store {
-    memory: MemoryStore,
-    writes: AtomicUsize,
-    /// Writes with a number (from 1) in this range fail.
-    broken: Mutex<Option<std::ops::RangeInclusive<usize>>>,
-    undeletable: AtomicBool,
-}
-
 impl Store {
     fn text(&self) -> Option<String> {
         self.memory.load().unwrap().map(|blob| String::from_utf8(blob).unwrap())
@@ -126,30 +54,6 @@ impl Store {
 
     fn break_writes(&self, numbers: std::ops::RangeInclusive<usize>) {
         *lock(&self.broken) = Some(numbers);
-    }
-}
-
-#[derive(Clone)]
-struct Shared(Arc<Store>);
-
-impl TokenStore for Shared {
-    fn load(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        self.0.memory.load()
-    }
-
-    fn save(&self, blob: &[u8]) -> Result<(), StoreError> {
-        let number = self.0.writes.fetch_add(1, Ordering::SeqCst) + 1;
-        if lock(&self.0.broken).as_ref().is_some_and(|broken| broken.contains(&number)) {
-            return Err(StoreError("locked".into()));
-        }
-        self.0.memory.save(blob)
-    }
-
-    fn delete(&self) -> Result<(), StoreError> {
-        if self.0.undeletable.load(Ordering::SeqCst) {
-            return Err(StoreError("locked".into()));
-        }
-        self.0.memory.delete()
     }
 }
 
@@ -214,9 +118,9 @@ fn setup_with(url: &str, change: impl FnOnce(&mut Config)) -> Setup {
     change(&mut config);
     let (app, tokens, access) = (Arc::new(Store::default()), Arc::default(), Arc::default());
     let stores = Stores {
-        app: Box::new(Shared(Arc::clone(&app))),
-        tokens: Box::new(Shared(Arc::clone(&tokens))),
-        access: Box::new(Shared(Arc::clone(&access))),
+        app: Box::new(Arc::clone(&app)),
+        tokens: Box::new(Arc::clone(&tokens)),
+        access: Box::new(Arc::clone(&access)),
     };
     let (sender, opened) = mpsc::channel();
     let opener: Opener = Box::new(move |url| {
@@ -239,28 +143,6 @@ fn connect(account: &Arc<Account>) -> Login {
     connect_with(account, APP_ID, SECRET)
 }
 
-struct Authorize {
-    redirect_uri: String,
-    state: String,
-    query: HashMap<String, String>,
-}
-
-fn authorize(opened: &Receiver<String>) -> Authorize {
-    let url = Url::parse(&opened.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
-    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
-    Authorize { redirect_uri: query["redirect_uri"].clone(), state: query["state"].clone(), query }
-}
-
-/// What the browser does after the user answered; returns the status of the page.
-fn visit(url: &str) -> u16 {
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into();
-    agent.get(url).call().unwrap().status().as_u16()
-}
-
-fn approve(login: &Authorize) {
-    assert_eq!(visit(&format!("{}?state={}&code=the-code", login.redirect_uri, login.state)), 200);
-}
-
 fn log_in(setup: &Setup) -> Result<Status, Error> {
     let login = connect(&setup.account);
     approve(&authorize(&setup.opened));
@@ -269,11 +151,6 @@ fn log_in(setup: &Setup) -> Result<Status, Error> {
 
 fn message(result: Result<Status, Error>) -> String {
     result.unwrap_err().to_string()
-}
-
-/// A port that was free a moment ago.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn basic(app_id: &str, secret: &str) -> String {
@@ -371,7 +248,10 @@ fn a_port_taken_on_either_address_is_reported() {
         let port = taken.local_addr().unwrap().port();
         let setup = setup_with(&fake.url, |config| config.port = port);
 
-        assert_eq!(message(connect(&setup.account).join().unwrap()), Error::PortBusy(port).to_string());
+        assert_eq!(
+            message(connect(&setup.account).join().unwrap()),
+            Error::Login(LoginError::PortBusy(port)).to_string()
+        );
         assert!(setup.opened.try_recv().is_err());
     }
 }
@@ -400,10 +280,10 @@ fn a_denied_or_unanswered_login_says_so() {
     let login = connect(&denied.account);
     let page = authorize(&denied.opened);
     visit(&format!("{}?error=access_denied&state={}", page.redirect_uri, page.state));
-    assert_eq!(message(login.join().unwrap()), Error::Denied.to_string());
+    assert_eq!(message(login.join().unwrap()), Error::Login(LoginError::Denied).to_string());
 
     let unanswered = setup_with(&fake.url, |config| config.login_timeout = Duration::from_millis(100));
-    assert_eq!(message(connect(&unanswered.account).join().unwrap()), Error::TimedOut.to_string());
+    assert_eq!(message(connect(&unanswered.account).join().unwrap()), Error::Login(LoginError::TimedOut).to_string());
     assert!(fake.requests(TOKEN).is_empty());
 }
 
@@ -415,13 +295,13 @@ fn a_cancelled_or_replaced_login_frees_the_port() {
     let first = connect(&setup.account);
     authorize(&setup.opened);
     setup.account.cancel_connect();
-    assert_eq!(message(first.join().unwrap()), Error::Cancelled.to_string());
+    assert_eq!(message(first.join().unwrap()), Error::Login(LoginError::Cancelled).to_string());
 
     let second = connect(&setup.account);
     authorize(&setup.opened);
     let third = connect(&setup.account);
 
-    assert_eq!(message(second.join().unwrap()), Error::Cancelled.to_string());
+    assert_eq!(message(second.join().unwrap()), Error::Login(LoginError::Cancelled).to_string());
     approve(&authorize(&setup.opened));
     assert!(third.join().unwrap().unwrap().connected);
     TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -434,10 +314,10 @@ fn a_failed_exchange_never_repeats_what_pinterest_wrote() {
     let nothing = format!("http://127.0.0.1:{}", free_port());
     let busy = answering(503, "");
     for (url, expected) in [
-        (&refusing.url, Error::Rejected("HTTP 401, код 2".into())),
-        (&oauth.url, Error::Rejected("HTTP 400, invalid_grant".into())),
-        (&nothing, Error::Network),
-        (&busy.url, Error::Unavailable(503)),
+        (&refusing.url, Error::Login(LoginError::Rejected("HTTP 401, код 2".into()))),
+        (&oauth.url, Error::Login(LoginError::Rejected("HTTP 400, invalid_grant".into()))),
+        (&nothing, Error::Login(LoginError::Network)),
+        (&busy.url, Error::Login(LoginError::Unavailable(503))),
     ] {
         let setup = setup(url);
 
@@ -454,7 +334,7 @@ fn a_login_without_a_refresh_token_is_rejected() {
     let fake = answering(200, r#"{"access_token":"access-1","expires_in":100}"#);
     let setup = setup(&fake.url);
 
-    assert!(matches!(log_in(&setup), Err(Error::Rejected(_))));
+    assert!(matches!(log_in(&setup), Err(Error::Login(LoginError::Rejected(_)))));
     assert!(setup.record().is_none());
 }
 
@@ -581,24 +461,8 @@ fn a_refresh_uses_the_app_of_its_tokens() {
 }
 
 /// A willing Pinterest that holds back its answer on one path until told to go on.
-struct Gated {
-    fake: Fake,
-    arrived: Receiver<()>,
-    release: mpsc::Sender<()>,
-}
-
-fn gated(path: &'static str) -> Gated {
-    let (arrive, arrived) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let released = Mutex::new(released);
-    let fake = Fake::start(move |request| {
-        if request.path == path {
-            arrive.send(()).unwrap();
-            lock(&released).recv_timeout(Duration::from_secs(10)).unwrap();
-        }
-        answer(request, 1)
-    });
-    Gated { fake, arrived, release }
+fn gated_pinterest(path: &'static str) -> Gated {
+    gated(path, |request| answer(request, 1))
 }
 
 #[test]
@@ -607,16 +471,12 @@ fn a_login_stopped_while_pinterest_answers_stores_no_tokens() {
     let disconnect: fn(&Account) = |account| assert!(!account.disconnect().unwrap().connected);
     for path in [TOKEN, ME] {
         for stop in [cancel, disconnect] {
-            let gated = gated(path);
+            let gated = gated_pinterest(path);
             let setup = setup(&gated.fake.url);
             let login = connect(&setup.account);
-            approve(&authorize(&setup.opened));
-            gated.arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+            let result = stop_while_held(&gated, &setup.opened, login, || stop(&setup.account));
 
-            stop(&setup.account);
-            gated.release.send(()).unwrap();
-
-            assert_eq!(message(login.join().unwrap()), Error::Cancelled.to_string(), "{path}");
+            assert_eq!(message(result), Error::Login(LoginError::Cancelled).to_string(), "{path}");
             assert!(setup.record().is_none() && setup.access.text().is_none(), "{path}");
         }
     }
@@ -624,21 +484,15 @@ fn a_login_stopped_while_pinterest_answers_stores_no_tokens() {
 
 #[test]
 fn a_disconnect_during_a_refresh_waits_and_removes_the_new_pair() {
-    let gated = gated(TOKEN);
+    let gated = gated_pinterest(TOKEN);
     let setup = setup(&gated.fake.url);
     setup.put(0);
 
-    std::thread::scope(|scope| {
-        let refresh = scope.spawn(|| setup.account.access_token());
-        gated.arrived.recv_timeout(Duration::from_secs(10)).unwrap();
-        let disconnect = scope.spawn(|| setup.account.disconnect());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!disconnect.is_finished());
-        gated.release.send(()).unwrap();
+    let (refreshed, disconnected) =
+        disconnect_during_refresh(&gated, || setup.account.access_token(), || setup.account.disconnect());
 
-        assert_eq!(refresh.join().unwrap().unwrap(), "access-1");
-        assert!(!disconnect.join().unwrap().unwrap().connected);
-    });
+    assert_eq!(refreshed.unwrap(), "access-1");
+    assert!(!disconnected.unwrap().connected);
 
     assert!(setup.record().is_none() && setup.access.text().is_none());
 }
@@ -756,10 +610,10 @@ fn passing_failures_keep_the_tokens() {
     let broken = answering(500, r#"{"error":"invalid_grant"}"#);
     let garbled = answering(200, "<html>");
     for (url, expected) in [
-        (&nothing, Error::Network),
-        (&busy.url, Error::Unavailable(429)),
-        (&broken.url, Error::Unavailable(500)),
-        (&garbled.url, Error::BadResponse),
+        (&nothing, Error::Login(LoginError::Network)),
+        (&busy.url, Error::Login(LoginError::Unavailable(429))),
+        (&broken.url, Error::Login(LoginError::Unavailable(500))),
+        (&garbled.url, Error::Login(LoginError::BadResponse)),
     ] {
         let setup = setup(url);
         setup.put(0);

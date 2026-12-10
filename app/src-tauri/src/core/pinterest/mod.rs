@@ -8,17 +8,20 @@ mod oauth;
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::core::auth::login::{self, LoginError};
 use crate::core::auth::loopback::{self, Loopback};
-use crate::core::auth::{Failure, Grant, Opener, StoreError, TokenStore, lock, now};
+use crate::core::auth::{
+    Grant, Opener, StoreError, TokenStore, lock, now, read_settings, serialize_as_message, write_settings,
+};
 
 /// Where a user creates the app that gives an App ID and a secret key.
 pub const CONSOLE_URL: &str = "https://developers.pinterest.com/apps/";
@@ -49,27 +52,8 @@ pub enum Error {
     MissingSecret,
     #[error("App secret key содержит недопустимые символы. Скопируйте его целиком.")]
     InvalidSecret,
-    #[error("Порт {0} занят другой программой. Закройте её и попробуйте снова.")]
-    PortBusy(u16),
-    #[error("Не удалось открыть порт {0} для ответа Pinterest: {1}")]
-    Listen(u16, std::io::Error),
-    /// The cause is left out of the message: it can repeat the whole login URL.
-    #[error("Не удалось открыть браузер.")]
-    Browser(std::io::Error),
-    #[error("Вы отклонили доступ на странице Pinterest.")]
-    Denied,
-    #[error("Вход отменён.")]
-    Cancelled,
-    #[error("Время ожидания входа истекло (5 минут). Попробуйте снова.")]
-    TimedOut,
-    #[error("Pinterest отклонил вход ({0}). Проверьте App ID, App secret key и настройки приложения.")]
-    Rejected(String),
-    #[error("Нет связи с Pinterest. Проверьте подключение к интернету и попробуйте снова.")]
-    Network,
-    #[error("Pinterest не выполнил запрос (HTTP {0}). Попробуйте позже.")]
-    Unavailable(u16),
-    #[error("Pinterest прислал непонятный ответ. Попробуйте позже.")]
-    BadResponse,
+    #[error("{}", login_message(.0))]
+    Login(LoginError),
     #[error("Не удалось обратиться к связке ключей: {0}")]
     Keychain(#[from] StoreError),
     #[error("Не удалось сохранить настройки: {0}")]
@@ -82,22 +66,31 @@ pub enum Error {
     Internal,
 }
 
-impl Serialize for Error {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+serialize_as_message!(Error);
+
+impl From<LoginError> for Error {
+    fn from(error: LoginError) -> Self {
+        Self::Login(error)
     }
 }
 
-impl From<loopback::Error> for Error {
-    fn from(error: loopback::Error) -> Self {
-        match error {
-            loopback::Error::PortBusy(port) => Self::PortBusy(port),
-            loopback::Error::Listen(port, cause) => Self::Listen(port, cause),
-            loopback::Error::Denied => Self::Denied,
-            loopback::Error::Cancelled => Self::Cancelled,
-            loopback::Error::TimedOut => Self::TimedOut,
-            loopback::Error::Rejected(code) => Self::Rejected(code),
+fn login_message(error: &LoginError) -> String {
+    match error {
+        LoginError::PortBusy(port) => format!("Порт {port} занят другой программой. Закройте её и попробуйте снова."),
+        LoginError::Listen(port, cause) => format!("Не удалось открыть порт {port} для ответа Pinterest: {cause}"),
+        // the cause is left out: it can repeat the whole login URL
+        LoginError::Browser(_) => "Не удалось открыть браузер.".into(),
+        LoginError::Denied => "Вы отклонили доступ на странице Pinterest.".into(),
+        LoginError::Cancelled => "Вход отменён.".into(),
+        LoginError::TimedOut => "Время ожидания входа истекло (5 минут). Попробуйте снова.".into(),
+        LoginError::Rejected(reason) => {
+            format!("Pinterest отклонил вход ({reason}). Проверьте App ID, App secret key и настройки приложения.")
         }
+        LoginError::Network => "Нет связи с Pinterest. Проверьте подключение к интернету и попробуйте снова.".into(),
+        LoginError::Unavailable(status) => {
+            format!("Pinterest не выполнил запрос (HTTP {status}). Попробуйте позже.")
+        }
+        LoginError::BadResponse => "Pinterest прислал непонятный ответ. Попробуйте позже.".into(),
     }
 }
 
@@ -176,7 +169,7 @@ pub struct Attempt {
 
 impl Attempt {
     fn check(&self) -> Result<(), Error> {
-        if self.cancelled.load(Ordering::SeqCst) { Err(Error::Cancelled) } else { Ok(()) }
+        Ok(login::check(&self.cancelled)?)
     }
 }
 
@@ -266,15 +259,12 @@ impl Account {
     /// Pinterest refused the refresh token (the tokens are removed), or the store cannot be read at all. Any
     /// other failure of the refresh leaves the account connected.
     pub fn check(&self) -> Result<Status, Error> {
-        let before = self.status()?;
-        if !before.connected {
-            return Ok(before);
-        }
-        match self.access_token() {
-            Err(Error::ReconnectRequired) => Err(Error::ReconnectRequired),
-            // nothing else says the login is lost; whatever needs the token next reports it
-            Ok(_) | Err(_) => Ok(self.status().unwrap_or(before)),
-        }
+        login::checked_status(
+            || self.status(),
+            |status| status.connected,
+            || self.access_token(),
+            |error| matches!(error, Error::ReconnectRequired),
+        )
     }
 
     /// Saves the App ID and cancels the login that is still pending, if any. Returns at once, so a
@@ -296,8 +286,7 @@ impl Account {
             return Err(Error::InvalidSecret);
         }
         self.save_app_id(app_id).map_err(Error::Settings)?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        std::mem::replace(&mut *lock(&self.latest), Arc::clone(&cancelled)).store(true, Ordering::SeqCst);
+        let cancelled = login::begin(&self.latest);
         let app_secret = (!app_secret.is_empty()).then(|| app_secret.to_owned());
         Ok(Attempt { app_id: app_id.to_owned(), app_secret, cancelled })
     }
@@ -310,25 +299,27 @@ impl Account {
     /// Pinterest or the store failed.
     pub fn finish_connect(&self, attempt: Attempt) -> Result<Status, Error> {
         let state = crate::core::auth::random().ok_or(Error::Internal)?;
-        let (app, code, redirect_uri) = {
-            // a cancelled login lets go of this within one poll
-            let _listening = lock(&self.listening);
-            attempt.check()?;
-            let app = self.credentials(&attempt)?;
-            let loopback = Loopback::bind_localhost(self.config.port)?;
-            let redirect_uri = loopback::localhost_callback_url(loopback.port());
-            let url = oauth::authorize_url(&self.config.endpoints, &app.app_id, &redirect_uri, &state)?;
-            (self.open_url)(&url).map_err(Error::Browser)?;
-            let code = loopback.wait(&state, self.config.login_timeout, &attempt.cancelled)?;
-            (app, code, redirect_uri)
-        };
+        let (code, (app, redirect_uri)) = login::wait_for_code(
+            &self.listening,
+            &attempt.cancelled,
+            &state,
+            self.config.login_timeout,
+            &self.open_url,
+            || {
+                let app = self.credentials(&attempt)?;
+                let loopback = Loopback::bind_localhost(self.config.port)?;
+                let redirect_uri = loopback::localhost_callback_url(loopback.port());
+                let url = oauth::authorize_url(&self.config.endpoints, &app.app_id, &redirect_uri, &state)?;
+                Ok::<_, Error>((loopback, url, (app, redirect_uri)))
+            },
+        )?;
         attempt.check()?;
 
-        let grant =
-            oauth::exchange(&self.http, &self.config.endpoints, &app, &code, &redirect_uri).map_err(login_error)?;
+        let grant = oauth::exchange(&self.http, &self.config.endpoints, &app, &code, &redirect_uri)
+            .map_err(|failure| failure.at_login())?;
         let Grant { access_token, refresh_token, expires_in } = grant;
         let Some(refresh) = refresh_token else {
-            return Err(Error::Rejected("нет refresh token".into()));
+            return Err(LoginError::Rejected("нет refresh token".into()).into());
         };
         let mut tokens =
             Tokens { app, access: access_token, refresh, expires_at: now().saturating_add(expires_in), username: None };
@@ -363,7 +354,7 @@ impl Account {
 
     /// Makes the pending login fail with [`Error::Cancelled`] and free the port. Does nothing without one.
     pub fn cancel_connect(&self) {
-        lock(&self.latest).store(true, Ordering::SeqCst);
+        login::cancel(&self.latest);
     }
 
     /// Removes the tokens. The App ID and the secret key stay. Pinterest is not told: it revokes only the
@@ -388,11 +379,7 @@ impl Account {
     /// Not connected; Pinterest refused the refresh token (the tokens are removed); a new pair cannot be saved;
     /// or the token has expired and Pinterest, the network or the store failed (the tokens are kept).
     pub fn access_token(&self) -> Result<String, Error> {
-        let mut unsaved = lock(&self.unsaved);
-        if let Some(tokens) = unsaved.as_ref() {
-            self.save(tokens)?;
-            *unsaved = None;
-        }
+        let mut unsaved = login::lock_saved(&self.unsaved, |tokens| self.save(tokens))?;
         // read under the lock: whoever held it before may have refreshed
         let Some(tokens) = self.load()? else { return Err(Error::NotConnected) };
         if tokens.expires_at > now().saturating_add(REFRESH_AHEAD_SECS) {
@@ -412,7 +399,7 @@ impl Account {
                 drop(self.delete_tokens());
                 return Err(Error::ReconnectRequired);
             }
-            Err(failure) => return or_current(refresh_error(failure), tokens.access),
+            Err(failure) => return or_current(failure.at_refresh().into(), tokens.access),
         };
         let new = Tokens {
             access: grant.access_token,
@@ -500,21 +487,11 @@ impl Account {
     }
 
     fn app_id(&self) -> String {
-        // a missing or damaged file only means typing the App ID again
-        std::fs::read(self.config.data_dir.join(SETTINGS_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
-            .unwrap_or_default()
-            .app_id
+        read_settings::<Settings>(&self.config.data_dir, SETTINGS_FILE).app_id
     }
 
     fn save_app_id(&self, app_id: &str) -> std::io::Result<()> {
-        let dir = &self.config.data_dir;
-        std::fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec(&Settings { app_id: app_id.to_owned() })?;
-        let partial = dir.join(format!("{SETTINGS_FILE}.part"));
-        std::fs::write(&partial, bytes)?;
-        std::fs::rename(partial, dir.join(SETTINGS_FILE))
+        write_settings(&self.config.data_dir, SETTINGS_FILE, &Settings { app_id: app_id.to_owned() })
     }
 }
 
@@ -524,23 +501,4 @@ fn is_credential(value: &str) -> bool {
 
 fn digest(access: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(access.as_bytes()))
-}
-
-fn login_error(failure: Failure) -> Error {
-    match failure {
-        Failure::Network => Error::Network,
-        Failure::Status { status, .. } if status == 429 || status >= 500 => Error::Unavailable(status),
-        Failure::Status { status, code: Some(code) } => Error::Rejected(format!("HTTP {status}, {code}")),
-        Failure::Status { status, code: None } => Error::Rejected(format!("HTTP {status}")),
-        Failure::Malformed => Error::BadResponse,
-    }
-}
-
-/// For the failures that keep the tokens.
-fn refresh_error(failure: Failure) -> Error {
-    match failure {
-        Failure::Network => Error::Network,
-        Failure::Status { status, .. } => Error::Unavailable(status),
-        Failure::Malformed => Error::BadResponse,
-    }
 }
