@@ -1,8 +1,9 @@
-//! What the window tests use instead of the outside world: a fake X, a browser that is one HTTP request and
-//! tokens in memory. Only in builds with the `e2e` feature.
+//! What the window tests use instead of the outside world: fakes of the networks, a browser that is one HTTP
+//! request and tokens in memory. Only in builds with the `e2e` feature.
 
 use std::path::PathBuf;
 
+use crate::core::pinterest;
 use crate::core::x::{Account, Config, Endpoints, MemoryStore};
 
 const X_URL_ENV: &str = "CAPTIO_E2E_X_URL";
@@ -26,4 +27,18 @@ fn browse(url: &str) -> std::io::Result<()> {
         }
     })?;
     Ok(())
+}
+
+const PINTEREST_URL_ENV: &str = "CAPTIO_E2E_PINTEREST_URL";
+
+pub fn pinterest_account(data_dir: PathBuf) -> pinterest::Account {
+    // the same discard port as for X: never the real Pinterest
+    let base = std::env::var(PINTEREST_URL_ENV).unwrap_or_else(|_| NO_X.into());
+    let config = pinterest::Config { endpoints: pinterest::Endpoints::at(&base), ..pinterest::Config::new(data_dir) };
+    let stores = pinterest::Stores {
+        app: Box::new(MemoryStore::default()),
+        tokens: Box::new(MemoryStore::default()),
+        access: Box::new(MemoryStore::default()),
+    };
+    pinterest::Account::new(config, stores, Box::new(browse))
 }

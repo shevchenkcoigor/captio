@@ -3,6 +3,7 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fakePinterestUrl } from './fakePinterest.ts'
 import { fakeXUrl } from './fakeX.ts'
 
 const home = (process.env.CAPTIO_E2E_HOME ??= mkdtempSync(join(tmpdir(), 'captio-e2e-')))
@@ -17,4 +18,5 @@ export const appEnv = {
   XDG_CONFIG_HOME: join(home, '.config'),
   XDG_CACHE_HOME: join(home, '.cache'),
   CAPTIO_E2E_X_URL: fakeXUrl,
+  CAPTIO_E2E_PINTEREST_URL: fakePinterestUrl,
 }

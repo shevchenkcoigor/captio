@@ -1,80 +1,19 @@
 //! The account against a fake X on this machine. Nothing here reaches the real one.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
-use url::{Url, form_urlencoded};
+use url::Url;
 
 use super::*;
+use crate::core::auth::testing::{
+    Fake as FakeX, Gated, Store, approve, authorize, disconnect_during_refresh, free_port, gated, stop_while_held,
+    visit,
+};
 
 const CLIENT_ID: &str = "test-client";
-
-#[derive(Debug, Clone)]
-struct Request {
-    path: String,
-    authorization: String,
-    form: HashMap<String, String>,
-}
-
-type Answers = Box<dyn Fn(&Request) -> (u16, String) + Send + Sync>;
-
-struct FakeX {
-    url: String,
-    seen: Arc<Mutex<Vec<Request>>>,
-}
-
-impl FakeX {
-    fn start(answers: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
-        let answers: Arc<Answers> = Arc::new(Box::new(answers));
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (log, answers) = (Arc::clone(&log), Arc::clone(&answers));
-                std::thread::spawn(move || serve(stream, &log, answers.as_ref()));
-            }
-        });
-        Self { url, seen }
-    }
-
-    fn requests(&self, path: &str) -> Vec<Request> {
-        lock(&self.seen).iter().filter(|request| request.path == path).cloned().collect()
-    }
-}
-
-fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, answers: &Answers) {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let (mut length, mut authorization) = (0, String::new());
-    loop {
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        let Some((name, value)) = line.trim().split_once(':') else { break };
-        match name.to_ascii_lowercase().as_str() {
-            "content-length" => length = value.trim().parse().unwrap(),
-            "authorization" => value.trim().clone_into(&mut authorization),
-            _ => {}
-        }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    let request = Request { path, authorization, form: form_urlencoded::parse(&body).into_owned().collect() };
-    lock(log).push(request.clone());
-    let (status, body) = answers(&request);
-    let response = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    // the client may have given up
-    drop(reader.get_mut().write_all(response.as_bytes()));
-}
 
 fn grant(number: usize) -> String {
     format!(
@@ -94,33 +33,6 @@ fn willing_x() -> FakeX {
 
 fn x_answering(status: u16, body: &'static str) -> FakeX {
     FakeX::start(move |_| (status, body.into()))
-}
-
-/// Memory that records every write and can be told to refuse them.
-#[derive(Default)]
-struct Store {
-    memory: MemoryStore,
-    writes: AtomicUsize,
-    /// Writes with a number (from 1) in this range fail.
-    broken: Mutex<Option<std::ops::RangeInclusive<usize>>>,
-}
-
-impl TokenStore for Arc<Store> {
-    fn load(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        self.memory.load()
-    }
-
-    fn save(&self, blob: &[u8]) -> Result<(), StoreError> {
-        let number = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
-        if lock(&self.broken).as_ref().is_some_and(|broken| broken.contains(&number)) {
-            return Err(StoreError("locked".into()));
-        }
-        self.memory.save(blob)
-    }
-
-    fn delete(&self) -> Result<(), StoreError> {
-        self.memory.delete()
-    }
 }
 
 impl Store {
@@ -180,35 +92,8 @@ fn connect(account: &Arc<Account>) -> Login {
     std::thread::spawn(move || account.finish_connect(attempt))
 }
 
-struct Authorize {
-    redirect_uri: String,
-    state: String,
-    query: HashMap<String, String>,
-}
-
-fn authorize(opened: &Receiver<String>) -> Authorize {
-    let url = Url::parse(&opened.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
-    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
-    Authorize { redirect_uri: query["redirect_uri"].clone(), state: query["state"].clone(), query }
-}
-
-/// What the browser does after the user answered; returns the status of the page.
-fn visit(url: &str) -> u16 {
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into();
-    agent.get(url).call().unwrap().status().as_u16()
-}
-
-fn approve(login: &Authorize) {
-    assert_eq!(visit(&format!("{}?state={}&code=the-code", login.redirect_uri, login.state)), 200);
-}
-
 fn message(result: Result<Status, Error>) -> String {
     result.unwrap_err().to_string()
-}
-
-/// A port that was free a moment ago.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 #[test]
@@ -418,28 +303,12 @@ fn the_client_id_is_trimmed_checked_and_kept() {
 }
 
 /// A willing X that holds back its answer on one path until told to go on.
-struct Gated {
-    x: FakeX,
-    arrived: Receiver<()>,
-    release: mpsc::Sender<()>,
-}
-
 fn gated_x(path: &'static str) -> Gated {
-    let (arrive, arrived) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let released = Mutex::new(released);
-    let x = FakeX::start(move |request| {
-        if request.path == path {
-            arrive.send(()).unwrap();
-            lock(&released).recv_timeout(Duration::from_secs(10)).unwrap();
-        }
-        match request.path.as_str() {
-            "/2/oauth2/token" => (200, grant(1)),
-            "/2/users/me" => (200, r#"{"data":{"username":"captio_test"}}"#.into()),
-            _ => (200, "{}".into()),
-        }
-    });
-    Gated { x, arrived, release }
+    gated(path, |request| match request.path.as_str() {
+        "/2/oauth2/token" => (200, grant(1)),
+        "/2/users/me" => (200, r#"{"data":{"username":"captio_test"}}"#.into()),
+        _ => (200, "{}".into()),
+    })
 }
 
 fn revoked(x: &FakeX) -> Vec<String> {
@@ -453,17 +322,13 @@ fn a_login_stopped_while_x_answers_stores_nothing_and_revokes() {
     for path in ["/2/oauth2/token", "/2/users/me"] {
         for stop in [cancel, disconnect] {
             let gated = gated_x(path);
-            let setup = setup(&gated.x.url);
+            let setup = setup(&gated.fake.url);
             let login = connect(&setup.account);
-            approve(&authorize(&setup.opened));
-            gated.arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+            let result = stop_while_held(&gated, &setup.opened, login, || stop(&setup.account));
 
-            stop(&setup.account);
-            gated.release.send(()).unwrap();
-
-            assert_eq!(message(login.join().unwrap()), Error::Cancelled.to_string(), "{path}");
+            assert_eq!(message(result), Error::Cancelled.to_string(), "{path}");
             assert!(setup.store.stored().is_none(), "{path}");
-            assert_eq!(revoked(&gated.x), ["refresh-1", "access-1"], "{path}");
+            assert_eq!(revoked(&gated.fake), ["refresh-1", "access-1"], "{path}");
         }
     }
 }
@@ -471,23 +336,17 @@ fn a_login_stopped_while_x_answers_stores_nothing_and_revokes() {
 #[test]
 fn a_disconnect_during_a_refresh_waits_and_removes_the_new_pair() {
     let gated = gated_x("/2/oauth2/token");
-    let setup = setup(&gated.x.url);
+    let setup = setup(&gated.fake.url);
     setup.store.put(0);
 
-    std::thread::scope(|scope| {
-        let refresh = scope.spawn(|| setup.account.access_token());
-        gated.arrived.recv_timeout(Duration::from_secs(10)).unwrap();
-        let disconnect = scope.spawn(|| setup.account.disconnect());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!disconnect.is_finished());
-        gated.release.send(()).unwrap();
+    let (refreshed, disconnected) =
+        disconnect_during_refresh(&gated, || setup.account.access_token(), || setup.account.disconnect());
 
-        assert_eq!(refresh.join().unwrap().unwrap(), "access-1");
-        assert!(!disconnect.join().unwrap().unwrap().connected);
-    });
+    assert_eq!(refreshed.unwrap(), "access-1");
+    assert!(!disconnected.unwrap().connected);
 
     assert!(setup.store.stored().is_none());
-    assert_eq!(revoked(&gated.x), ["refresh-1", "access-1"]);
+    assert_eq!(revoked(&gated.fake), ["refresh-1", "access-1"]);
 }
 
 #[test]

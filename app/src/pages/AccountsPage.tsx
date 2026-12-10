@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { listNetworks, type Network } from '../lib/api'
+import { PinterestAccount } from './PinterestAccount'
 import { XAccount } from './XAccount'
 
 export function AccountsPage() {
@@ -19,10 +20,15 @@ export function AccountsPage() {
           network.id === 'x' ? (
             <XAccount key={network.id} name={network.name} />
           ) : (
-            <li key={network.id}>{network.name}: не подключён</li>
+            otherAccount(network)
           ),
         )}
       </ul>
     </>
   )
+}
+
+function otherAccount({ id, name }: Network) {
+  if (id === 'pinterest') return <PinterestAccount key={id} name={name} />
+  return <li key={id}>{name}: не подключён</li>
 }

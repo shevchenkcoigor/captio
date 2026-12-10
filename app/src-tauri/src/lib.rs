@@ -2,6 +2,7 @@ pub mod core;
 #[cfg(feature = "e2e")]
 mod e2e;
 mod networks_cmd;
+mod pinterest_cmd;
 #[cfg(not(feature = "e2e"))]
 mod secrets;
 mod x_cmd;
@@ -36,10 +37,17 @@ pub fn run() {
             #[cfg(all(feature = "e2e", target_os = "macos"))]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             app.manage(Arc::new(x_cmd::account(app.path().app_data_dir()?)));
+            app.manage(Arc::new(pinterest_cmd::account(app.path().app_data_dir()?)));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             networks_cmd::list_networks,
+            pinterest_cmd::pinterest_status,
+            pinterest_cmd::pinterest_check,
+            pinterest_cmd::pinterest_connect,
+            pinterest_cmd::pinterest_cancel_connect,
+            pinterest_cmd::pinterest_disconnect,
+            pinterest_cmd::pinterest_open_console,
             x_cmd::x_status,
             x_cmd::x_check,
             x_cmd::x_connect,
