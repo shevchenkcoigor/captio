@@ -4,6 +4,10 @@ Last updated: 10 December 2026
 
 Captio is an open-source desktop app for publishing posts to social networks. It is developed at [github.com/shevchenkcoigor/captio](https://github.com/shevchenkcoigor/captio). This policy covers the app and the data it handles when you connect an account, including a Pinterest or X account.
 
+## App purpose
+
+Captio is a desktop app that lets you publish your own posts to your own social network accounts from your computer. For Pinterest, the purpose is to connect your account and create pins on your boards with images and text that you choose. Creating pins is not available yet: the current version only connects the account.
+
 ## Summary
 
 Captio runs on your computer. It has no server of its own, and the developer does not receive, see or store any of your data. The app has no analytics, advertising or tracking.
